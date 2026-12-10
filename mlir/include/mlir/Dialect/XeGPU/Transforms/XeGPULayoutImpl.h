@@ -467,11 +467,13 @@ DistributeLayoutAttr setupPrefetchNdAnchorLayout(LayoutKind layoutKind,
 /// when valid, the consumer's `inst_data` / `sg_layout` are honored.
 /// Otherwise defaults derived from uArch block parameters are used.
 /// Use the block load's default when `consumerLayout` is absent.
-/// `numSg` is needed only for that default in Subgroup mode.
+/// In Subgroup mode, `specifiedLayout` supplies a tile to preserve when
+/// choosing a grid of `numSg` subgroups.
 DistributeLayoutAttr
 setupLoadNdAnchorLayout(LayoutKind layoutKind, VectorType vectorTy,
                         DistributeLayoutAttr consumerLayout, int numSg,
-                        const uArch::uArch *uArch);
+                        const uArch::uArch *uArch,
+                        DistributeLayoutAttr specifiedLayout = {});
 
 /// Sets up the anchor layouts for a dpas operands (A, B, and C/D).
 /// The numSg and consumerLayout (optional) are only used by sg layout creation.
@@ -480,6 +482,11 @@ std::optional<std::tuple<DistributeLayoutAttr, DistributeLayoutAttr,
 setupDpasLayout(LayoutKind layoutKind, VectorType aTy, VectorType bTy,
                 VectorType cdTy, DistributeLayoutAttr consumerLayout, int numSg,
                 const uArch::uArch *uArch);
+
+/// Derives the missing A and B tiles from a DPAS C/D layout at `layoutKind`.
+FailureOr<std::pair<LayoutAttr, LayoutAttr>>
+completeDpasOperandLayouts(LayoutKind layoutKind, DpasOp dpas,
+                           LayoutAttr cdLayout, const uArch::uArch *uArch);
 
 /// Sets up the anchor layouts for dpas_mx operands (A, B, C/D, A_scale, and
 /// B_scale). The numSg and consumerLayout (optional) are only used by sg layout

@@ -5,6 +5,21 @@
 // instead of silently leaving the op unlabeled.
 
 gpu.module @test {
+  func.func @load_inst_does_not_fit_subgroup(%src: memref<64x64xf32>, %dst: memref<64x64xf32>) {
+    %srcd = xegpu.create_nd_tdesc %src : memref<64x64xf32> -> !xegpu.tensor_desc<64x64xf32>
+    %dstd = xegpu.create_nd_tdesc %dst : memref<64x64xf32> -> !xegpu.tensor_desc<64x64xf32>
+    // expected-error@+1 {{Cannot find a subgroup layout for the specified instruction tile.}}
+    %v = xegpu.load_nd %srcd[0, 0] <{layout = #xegpu.layout<inst_data = [32, 32]>}>
+      : !xegpu.tensor_desc<64x64xf32> -> vector<64x64xf32>
+    xegpu.store_nd %v, %dstd[0, 0] <{layout = #xegpu.layout<sg_layout = [2, 4], sg_data = [32, 16]>}>
+      : vector<64x64xf32>, !xegpu.tensor_desc<64x64xf32>
+    return
+  }
+}
+
+// -----
+
+gpu.module @test {
   // No valid sg layout: 32 subgroups over 256 elements forces sg_data = 8 <
   // 16-lane tile, so every candidate is rejected.
   gpu.func @store_scatter_no_valid_sg_layout(%dest: memref<256xf16>) kernel attributes {known_block_size = array<i32: 512, 1, 1>} {

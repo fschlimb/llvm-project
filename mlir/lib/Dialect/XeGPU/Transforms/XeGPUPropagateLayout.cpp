@@ -589,10 +589,27 @@ void LayoutPropagation::visitDpasOp(xegpu::DpasOp dpas, LayoutsMutRef operands,
   if (hasParamsOfLayoutKind(anchorLayoutCD)) {
     xegpu::DistributeLayoutAttr anchorLayoutA = dpas.getLayoutAAttr();
     xegpu::DistributeLayoutAttr anchorLayoutB = dpas.getLayoutBAttr();
-    assert(hasParamsOfLayoutKind(anchorLayoutA) &&
-           "Expected anchor layout for DPAS A operand.");
-    assert(hasParamsOfLayoutKind(anchorLayoutB) &&
-           "Expected anchor layout for DPAS B operand.");
+    if (!anchorLayoutA && !anchorLayoutB &&
+        layoutKind != xegpu::LayoutKind::Lane) {
+      auto cdLayout = dyn_cast<xegpu::LayoutAttr>(anchorLayoutCD);
+      auto completed =
+          xegpu::completeDpasOperandLayouts(layoutKind, dpas, cdLayout, uArch);
+      if (failed(completed)) {
+        markFailure(dpas, "Cannot derive DPAS operand layouts from the "
+                          "specified C/D layout.");
+        return;
+      }
+      anchorLayoutA = completed->first;
+      anchorLayoutB = completed->second;
+      if (layoutKind == xegpu::LayoutKind::Subgroup) {
+        anchorLayouts.emplace_back(dpas.getLayoutAAttrName(), anchorLayoutA);
+        anchorLayouts.emplace_back(dpas.getLayoutBAttrName(), anchorLayoutB);
+      }
+    } else if (!hasParamsOfLayoutKind(anchorLayoutA) ||
+               !hasParamsOfLayoutKind(anchorLayoutB)) {
+      markFailure(dpas, "Expected layouts for both DPAS operands A and B.");
+      return;
+    }
     dpasALayout = anchorLayoutA;
     dpasBLayout = anchorLayoutB;
     dpasCDLayout = anchorLayoutCD;
@@ -894,11 +911,18 @@ void LayoutPropagation::visitLoadNdOp(xegpu::LoadNdOp load,
         getNumSgOrFail(load, uArch->getSubgroupSize(), consumerLayoutAttr);
     if (failed(numSgOrErr))
       return;
+    bool hasSpecifiedInst = layoutKind == xegpu::LayoutKind::Subgroup &&
+                            anchorLayout &&
+                            !anchorLayout.getEffectiveInstDataAsInt().empty();
     auto layoutAttr = xegpu::setupLoadNdAnchorLayout(
         layoutKind, load.getType(), consumerLayoutAttr, numSgOrErr.value_or(0),
-        uArch);
+        uArch, hasSpecifiedInst ? anchorLayout : nullptr);
     if (!layoutAttr) {
-      markWarning(load, "Failed to determine required layout for load_nd.");
+      if (hasSpecifiedInst)
+        markFailure(load, "Cannot find a subgroup layout for the specified "
+                          "instruction tile.");
+      else
+        markWarning(load, "Failed to determine required layout for load_nd.");
       return;
     }
     loadLayout = layoutAttr;
