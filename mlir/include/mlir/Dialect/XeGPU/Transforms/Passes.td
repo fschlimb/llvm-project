@@ -103,14 +103,18 @@ def XeGPUInsertPrefetch : Pass<"xegpu-insert-prefetch"> {
   let summary = "Insert prefetch_nd ops for load_nd ops in scf.for loops";
   let description = [{
     For every `scf.for` loop carrying the discardable attribute
-    `xegpu.prefetch_distance = N : i64`, this pass prefetches the tiles read by
-    the `xegpu.load_nd` ops in the loop body N iterations ahead. A `load_nd` may
-    carry its own `xegpu.prefetch_distance` to override the loop's value; a
-    distance of 0 disables prefetching for that load.
+    `xegpu.prefetch = #xegpu.prefetch_policy<distance = N>`, this pass
+    prefetches the tiles read by the `xegpu.load_nd` ops in the loop body N
+    iterations ahead. A `load_nd` may carry its own `xegpu.prefetch` to
+    override individual fields of the loop's policy; a distance of 0 disables
+    prefetching for that load. In-loop prefetches are placed right before
+    their load (`placement = near_load`, the default) or at the start of the
+    loop body (`placement = loop_start`). There, they are ordered by the
+    load's `issue_order` (default 0), then by load order.
 
     For a loop `for %iv = %lb to %ub step %s`, prefetching distance N emits
       - a prologue before the loop prefetching iterations 0 .. N-1, and
-      - a prefetch right before the load for iteration `%iv + N * %s`.
+      - an in-loop prefetch for iteration `%iv + N * %s`.
     If the static trip count is at most N, prefetch only the live iterations
     in the prologue. If the trip count is unknown, emit the prologue without
     runtime checks.
@@ -118,15 +122,18 @@ def XeGPUInsertPrefetch : Pass<"xegpu-insert-prefetch"> {
     Load offsets may be computed from the induction variable, from loop
     invariant values, and from scalar integer or index iter_args whose
     yielded value is `iter_arg + invariant`. Loads with any other offset
-    dependence are left alone.
+    dependence are left alone, unless the load's own policy sets `distance`
+    or `layout`, in which case failing to prefetch it is an error.
 
-    The inserted `prefetch_nd` ops use a fresh `create_nd_tdesc` and carry no
-    layout. Layout propagation assigns them a cooperative layout that splits
-    the tile across all subgroups. The pass is meant to run at workgroup level,
-    before layout propagation. It skips loads whose descriptors have rank
-    below two or whose prefetch layout cannot be determined from the Xe target
-    and kernel `known_block_size`. It removes the `xegpu.prefetch_distance`
-    attributes it consumes.
+    The inserted `prefetch_nd` ops use a fresh `create_nd_tdesc` and carry the
+    load's policy `layout`, if any. That layout must distribute the tile over
+    at most the kernel's subgroups, or exactly over an enclosing
+    `sg_id_range`. Otherwise, layout propagation assigns the prefetches a
+    cooperative layout that splits the tile across all subgroups. The pass is
+    meant to run at workgroup level, before layout propagation. It skips loads
+    whose descriptors have rank below two or whose prefetch layout cannot be
+    determined from the Xe target and kernel `known_block_size`. It removes
+    the `xegpu.prefetch` attributes it consumes.
 
     In-loop prefetches may go past the loop's upper bound. No guard is
     emitted: block prefetches outside the tensor descriptor's shape are
