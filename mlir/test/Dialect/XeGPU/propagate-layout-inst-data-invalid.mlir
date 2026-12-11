@@ -1,5 +1,18 @@
 // RUN: mlir-opt -xevm-attach-target='chip=cri' -test-xegpu-propagate-layouts="layout-kind=inst" -split-input-file -verify-diagnostics %s
 
+gpu.module @test {
+  gpu.func @dpas_cd_tile_has_unsupported_n() kernel {
+    %a = arith.constant dense<1.0> : vector<16x32xf16>
+    %b = arith.constant dense<2.0> : vector<32x32xf16>
+    // expected-error@+1 {{Cannot derive DPAS operand layouts from the specified C/D layout.}}
+    %d = xegpu.dpas %a, %b <{layout_cd = #xegpu.layout<inst_data = [4, 32]>}>
+      : vector<16x32xf16>, vector<32x32xf16> -> vector<16x32xf32>
+    gpu.return
+  }
+}
+
+// -----
+
 // A shape cast that splits one source dim into several result dims can only
 // take a consumer layout whose lanes own data the collapsed source dim can
 // describe, i.e. one contiguous run per lane.

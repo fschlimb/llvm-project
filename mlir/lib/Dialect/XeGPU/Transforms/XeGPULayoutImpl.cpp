@@ -1661,54 +1661,29 @@ getDpasSubgroupLayouts(
   return std::make_tuple(dpasALayout, dpasBLayout, dpasCDLayout);
 }
 
-FailureOr<std::pair<xegpu::LayoutAttr, xegpu::LayoutAttr>>
-xegpu::completeDpasOperandLayouts(LayoutKind layoutKind, DpasOp dpas,
-                                  LayoutAttr cdLayout,
-                                  const uArch::uArch *uArch) {
-  VectorType aTy = dpas.getLhsType(), bTy = dpas.getRhsType();
-  VectorType cdTy = dpas.getResultType();
+std::optional<
+    std::pair<xegpu::DistributeLayoutAttr, xegpu::DistributeLayoutAttr>>
+xegpu::completeDpasSubgroupLayoutsFromCD(DistributeLayoutAttr cdLayout,
+                                         VectorType aTy, VectorType bTy,
+                                         VectorType cdTy) {
+  auto layout = dyn_cast<LayoutAttr>(cdLayout);
   int64_t rank = cdTy.getRank();
-  if (!cdLayout || rank < 2 || aTy.getRank() != rank || bTy.getRank() != rank ||
-      cdLayout.getRank() != rank)
-    return failure();
-
-  MLIRContext *context = dpas.getContext();
-  if (layoutKind == LayoutKind::InstData) {
-    const auto *instruction =
-        dyn_cast<uArch::SubgroupMatrixMultiplyAcc>(uArch->getInstruction(
-            uArch::InstructionKind::SubgroupMatrixMultiplyAcc));
-    if (!instruction)
-      return failure();
-    auto defaults = getDpasInstDataLayouts(aTy, bTy, cdTy, instruction);
-    if (!defaults)
-      return failure();
-    auto &[aTile, bTile, cdTile] = *defaults;
-    auto requested = cdLayout.getEffectiveInstDataAsInt();
-    int64_t m = requested[rank - 2];
-    cdTile[rank - 2] = m;
-    if (requested != cdTile ||
-        !llvm::is_contained(instruction->getSupportedM(aTy.getElementType()),
-                            m) ||
-        aTy.getShape().back() % aTile.back() != 0)
-      return failure();
-    aTile[rank - 2] = m;
-    return std::make_pair(buildLayout(context, {}, {}, aTile, {}, {}),
-                          buildLayout(context, {}, {}, bTile, {}, {}));
-  }
-
-  assert(layoutKind == LayoutKind::Subgroup);
+  if (!layout || rank < 2 || aTy.getRank() != rank || bTy.getRank() != rank ||
+      layout.getRank() != rank)
+    return std::nullopt;
   auto grid = cdLayout.getEffectiveSgLayoutAsInt();
   auto tile = cdLayout.getEffectiveSgDataAsInt();
   // Workgroup DPAS pairs tiles by cross product, not by batch index.
   for (int64_t dim = 0; dim < rank - 2; ++dim)
     if (cdTy.getDimSize(dim) != grid[dim] * tile[dim])
-      return failure();
+      return std::nullopt;
   int64_t kSize = aTy.getShape().back();
   if (!llvm::isInt<32>(kSize))
-    return failure();
+    return std::nullopt;
   auto aTile = tile;
   aTile[rank - 1] = kSize;
   tile[rank - 2] = kSize;
+  MLIRContext *context = cdTy.getContext();
   return std::make_pair(
       buildLayout(context, grid, aTile, {}, {}, {}, cdLayout.getOrder()),
       buildLayout(context, grid, tile, {}, {}, {}, cdLayout.getOrder()));
@@ -2021,16 +1996,17 @@ xegpu::setupPrefetchNdAnchorLayout(xegpu::LayoutKind layoutKind,
                                      uArchInstruction, uArch);
 }
 
-static xegpu::LayoutAttr completeLoadNdSubgroupLayout(
-    VectorType vecTy, xegpu::DistributeLayoutAttr consumerLayout,
-    xegpu::DistributeLayoutAttr specifiedLayout, int numSg) {
+std::optional<xegpu::DistributeLayoutAttr>
+xegpu::completeBlockLoadSubgroupLayoutFromInstData(
+    DistributeLayoutAttr specifiedLayout, DistributeLayoutAttr consumerLayout,
+    VectorType vecTy, int numSg) {
   auto specified = dyn_cast<xegpu::LayoutAttr>(specifiedLayout);
   if (!specified)
-    return {};
+    return std::nullopt;
   auto inst = specified.getEffectiveInstDataAsInt();
   if (static_cast<int64_t>(inst.size()) != vecTy.getRank() ||
       llvm::any_of(inst, [](int64_t size) { return size <= 0; }))
-    return {};
+    return std::nullopt;
 
   auto base = dyn_cast_if_present<xegpu::LayoutAttr>(consumerLayout);
   auto tile = base ? base.getEffectiveSgDataAsInt() : SmallVector<int64_t>();
@@ -2041,7 +2017,7 @@ static xegpu::LayoutAttr completeLoadNdSubgroupLayout(
       })) {
     auto candidates = getSgLayoutCandidates(vecTy.getShape(), inst, numSg);
     if (candidates.empty())
-      return {};
+      return std::nullopt;
     base = buildSgLayout(vecTy.getContext(), vecTy.getShape(), candidates[0]);
   }
   return xegpu::LayoutAttr::get(
@@ -2060,12 +2036,7 @@ xegpu::DistributeLayoutAttr
 xegpu::setupLoadNdAnchorLayout(xegpu::LayoutKind layoutKind,
                                VectorType resVecTy,
                                xegpu::DistributeLayoutAttr consumerLayout,
-                               int numSg, const xegpu::uArch::uArch *uArch,
-                               xegpu::DistributeLayoutAttr specifiedLayout) {
-  if (layoutKind == xegpu::LayoutKind::Subgroup && specifiedLayout)
-    return completeLoadNdSubgroupLayout(resVecTy, consumerLayout,
-                                        specifiedLayout, numSg);
-
+                               int numSg, const xegpu::uArch::uArch *uArch) {
   // Loads without a requested layout use the default block IO layout.
   if (!consumerLayout) {
     const auto *uArchInstruction =
@@ -2550,9 +2521,32 @@ xegpu::completeDpasLaneLayoutFromInstData(xegpu::DistributeLayoutAttr aLayout,
       laneLayoutCD, laneDataCD;
   // DPAS operands are never transposed, so the order comes back empty.
   llvm::SmallVector<int64_t> orderA, orderB, orderCD;
-  SmallVector<int64_t> instDataA = aLayout.getEffectiveInstDataAsInt();
-  SmallVector<int64_t> instDataB = bLayout.getEffectiveInstDataAsInt();
   SmallVector<int64_t> instDataCD = cdLayout.getEffectiveInstDataAsInt();
+  SmallVector<int64_t> instDataA, instDataB;
+  if (!aLayout && !bLayout) {
+    int64_t rank = cdTy.getRank();
+    if (!isa<LayoutAttr>(cdLayout) || rank < 2 || aTy.getRank() != rank ||
+        bTy.getRank() != rank ||
+        static_cast<int64_t>(instDataCD.size()) != rank)
+      return std::nullopt;
+    auto defaults = getDpasInstDataLayouts(aTy, bTy, cdTy, uArchInstruction);
+    if (!defaults)
+      return std::nullopt;
+    auto &[aTile, bTile, cdTile] = *defaults;
+    int64_t m = instDataCD[rank - 2];
+    cdTile[rank - 2] = m;
+    if (instDataCD != cdTile ||
+        !llvm::is_contained(
+            uArchInstruction->getSupportedM(aTy.getElementType()), m) ||
+        aTy.getShape().back() % aTile.back() != 0)
+      return std::nullopt;
+    instDataA = std::move(aTile);
+    instDataA[rank - 2] = m;
+    instDataB = std::move(bTile);
+  } else {
+    instDataA = aLayout.getEffectiveInstDataAsInt();
+    instDataB = bLayout.getEffectiveInstDataAsInt();
+  }
 
   if (isa<xegpu::uArch::Xe2, xegpu::uArch::Xe3p>(uArch)) {
     std::tie(laneLayoutA, laneDataA, orderA) =
@@ -2577,9 +2571,9 @@ xegpu::completeDpasLaneLayoutFromInstData(xegpu::DistributeLayoutAttr aLayout,
     return std::nullopt;
   return std::make_tuple(
       buildInstDataLayoutWithLane(context, instDataA, laneLayoutA, laneDataA,
-                                  aLayout.getOrder()),
+                                  aLayout ? aLayout.getOrder() : nullptr),
       buildInstDataLayoutWithLane(context, instDataB, laneLayoutB, laneDataB,
-                                  bLayout.getOrder()),
+                                  bLayout ? bLayout.getOrder() : nullptr),
       buildInstDataLayoutWithLane(context, instDataCD, laneLayoutCD, laneDataCD,
                                   cdLayout.getOrder()));
 }

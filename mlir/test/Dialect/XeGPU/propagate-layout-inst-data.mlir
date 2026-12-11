@@ -1,5 +1,22 @@
 // RUN: mlir-opt -xevm-attach-target='chip=cri' -test-xegpu-propagate-layouts="layout-kind=inst" -split-input-file %s | FileCheck %s
 
+gpu.module @test {
+  // CHECK-LABEL: gpu.func @dpas_from_cd_inst_data
+  // CHECK: xegpu.dpas
+  // CHECK-SAME: layout_a = #xegpu.layout<inst_data = [4, 16], lane_layout = [1, 16], lane_data = [1, 1]>
+  // CHECK-SAME: layout_b = #xegpu.layout<inst_data = [16, 16], lane_layout = [1, 16], lane_data = [2, 1]>
+  // CHECK-SAME: layout_cd = #xegpu.layout<inst_data = [4, 16], lane_layout = [1, 16], lane_data = [1, 1]>
+  gpu.func @dpas_from_cd_inst_data() kernel {
+    %a = arith.constant dense<1.0> : vector<16x32xf16>
+    %b = arith.constant dense<2.0> : vector<32x32xf16>
+    %d = xegpu.dpas %a, %b <{layout_cd = #xegpu.layout<inst_data = [4, 16]>}>
+      : vector<16x32xf16>, vector<32x32xf16> -> vector<16x32xf32>
+    gpu.return
+  }
+}
+
+// -----
+
 
 // CHECK-LABEL: func.func @load_store_no_array_len(
 // CHECK-SAME: %[[ARG0:[0-9a-zA-Z]+]]: memref<8x32xf32>, %[[ARG1:[0-9a-zA-Z]+]]: memref<8x32xf32>) {

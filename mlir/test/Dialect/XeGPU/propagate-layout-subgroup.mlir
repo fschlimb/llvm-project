@@ -1,7 +1,48 @@
 // RUN: mlir-opt -xevm-attach-target='chip=cri' -test-xegpu-propagate-layouts="layout-kind=subgroup" -split-input-file %s | FileCheck %s
 
 gpu.module @test {
-  // CHECK-LABEL: store_nd
+  // CHECK-LABEL: gpu.func @dpas_from_cd
+  // CHECK: xegpu.dpas
+  // CHECK-SAME: layout_a = #xegpu.layout<sg_layout = [4, 4], sg_data = [128, 32], order = [0, 1]>
+  // CHECK-SAME: layout_b = #xegpu.layout<sg_layout = [4, 4], sg_data = [32, 32], order = [0, 1]>
+  gpu.func @dpas_from_cd() kernel {
+    %a = arith.constant dense<1.0> : vector<128x32xf16>
+    %b = arith.constant dense<2.0> : vector<32x128xf16>
+    %d = xegpu.dpas %a, %b <{layout_cd = #xegpu.layout<sg_layout = [4, 4], sg_data = [128, 32], order = [0, 1]>}>
+      : vector<128x32xf16>, vector<32x128xf16> -> vector<128x128xf32>
+    gpu.return
+  }
+
+  // CHECK-LABEL: gpu.func @load_reuses_consumer_grid
+  // CHECK: xegpu.load_nd {{.*}} <{layout = #xegpu.layout<sg_layout = [8, 1], sg_data = [8, 64], inst_data = [8, 32], lane_layout = [1, 16], lane_data = [1, 2], order = [1, 0]>}>
+  gpu.func @load_reuses_consumer_grid(%src: memref<64x64xf16>, %dst: memref<64x64xf16>) kernel {
+    %srcd = xegpu.create_nd_tdesc %src : memref<64x64xf16> -> !xegpu.tensor_desc<64x64xf16>
+    %dstd = xegpu.create_nd_tdesc %dst : memref<64x64xf16> -> !xegpu.tensor_desc<64x64xf16>
+    %v = xegpu.load_nd %srcd[0, 0] <{layout = #xegpu.layout<inst_data = [8, 32], lane_layout = [1, 16], lane_data = [1, 2], order = [1, 0]>}>
+      : !xegpu.tensor_desc<64x64xf16> -> vector<64x64xf16>
+    xegpu.store_nd %v, %dstd[0, 0] <{layout = #xegpu.layout<sg_layout = [8, 1], sg_data = [8, 64]>}>
+      : vector<64x64xf16>, !xegpu.tensor_desc<64x64xf16>
+    gpu.return
+  }
+
+  // CHECK-LABEL: gpu.func @load_chooses_producer_grid
+  // CHECK: xegpu.load_nd {{.*}} <{layout = #xegpu.layout<sg_layout = [4, 2], sg_data = [16, 32], inst_data = [8, 32]>}>
+  // CHECK: xegpu.store_nd {{.*}} <{layout = #xegpu.layout<sg_layout = [2, 4], sg_data = [32, 16]>}>
+  gpu.func @load_chooses_producer_grid(%src: memref<64x64xf16>, %dst: memref<64x64xf16>) kernel {
+    %srcd = xegpu.create_nd_tdesc %src : memref<64x64xf16> -> !xegpu.tensor_desc<64x64xf16>
+    %dstd = xegpu.create_nd_tdesc %dst : memref<64x64xf16> -> !xegpu.tensor_desc<64x64xf16>
+    %v = xegpu.load_nd %srcd[0, 0] <{layout = #xegpu.layout<inst_data = [8, 32]>}>
+      : !xegpu.tensor_desc<64x64xf16> -> vector<64x64xf16>
+    xegpu.store_nd %v, %dstd[0, 0] <{layout = #xegpu.layout<sg_layout = [2, 4], sg_data = [32, 16]>}>
+      : vector<64x64xf16>, !xegpu.tensor_desc<64x64xf16>
+    gpu.return
+  }
+}
+
+// -----
+
+gpu.module @test {
+  // CHECK-LABEL: func.func @store_nd(
   // CHECK-SAME: %[[ARG_0:.*]]: memref<256x128xf32>
   func.func @store_nd(%src: memref<256x128xf32>) {
     // CHECK: %[[TDESC:.*]] = xegpu.create_nd_tdesc %[[ARG_0]] : memref<256x128xf32>
