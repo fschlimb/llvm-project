@@ -447,6 +447,11 @@ std::optional<DistributeLayoutAttr> completeBlockLoadLaneLayoutFromInstData(
     const xegpu::uArch::BlockIOInstructionInterface *uArchInstruction,
     const int subgroupSize);
 
+/// Completes a load_nd subgroup layout while preserving its instruction tile.
+std::optional<DistributeLayoutAttr> completeBlockLoadSubgroupLayoutFromInstData(
+    DistributeLayoutAttr specifiedLayout, DistributeLayoutAttr consumerLayout,
+    VectorType vectorTy, int numSg);
+
 /// Sets up the anchor layout for a store_nd operation. StoreNd does not
 /// consider a consumer layout (it is a data sink), and picks its layout from
 /// uArch block parameters. `numSg` is only used for Subgroup-kind layouts.
@@ -481,6 +486,11 @@ setupDpasLayout(LayoutKind layoutKind, VectorType aTy, VectorType bTy,
                 VectorType cdTy, DistributeLayoutAttr consumerLayout, int numSg,
                 const uArch::uArch *uArch);
 
+/// Derives DPAS A and B subgroup layouts from C/D, broadcasting K.
+std::optional<std::pair<DistributeLayoutAttr, DistributeLayoutAttr>>
+completeDpasSubgroupLayoutsFromCD(DistributeLayoutAttr cdLayout, VectorType aTy,
+                                  VectorType bTy, VectorType cdTy);
+
 /// Sets up the anchor layouts for dpas_mx operands (A, B, C/D, A_scale, and
 /// B_scale). The numSg and consumerLayout (optional) are only used by sg layout
 /// creation. A_scale and B_scale are optional.
@@ -492,10 +502,9 @@ setupDpasMxLayout(LayoutKind layoutKind, VectorType aTy, VectorType bTy,
                   DistributeLayoutAttr consumerLayout, int numSg,
                   const uArch::uArch *uArch);
 
-/// Completes user-provided DPAS A/B/C-D anchors that carry only inst_data by
-/// filling in lane_layout / lane_data derived from the operand shapes (mirrors
-/// the InstData branch of setupDpasLayout). Returns nullopt if the uArch lacks
-/// the matmul instruction.
+/// Completes DPAS instruction tiles with lane_layout / lane_data. The A and B
+/// layouts must either both be provided or both be absent. When absent, their
+/// instruction tiles are derived from C/D.
 std::optional<std::tuple<DistributeLayoutAttr, DistributeLayoutAttr,
                          DistributeLayoutAttr>>
 completeDpasLaneLayoutFromInstData(DistributeLayoutAttr aLayout,

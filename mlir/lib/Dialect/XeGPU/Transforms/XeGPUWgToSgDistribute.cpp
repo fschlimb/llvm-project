@@ -21,8 +21,10 @@
 #include "mlir/Dialect/XeGPU/Transforms/Transforms.h"
 #include "mlir/Dialect/XeGPU/Transforms/XeGPULayoutImpl.h"
 #include "mlir/Dialect/XeGPU/Utils/XeGPUUtils.h"
+#include "mlir/Dialect/XeGPU/uArch/uArchCommon.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include <optional>
 
 namespace mlir {
@@ -46,6 +48,25 @@ static xegpu::RangeAttr getRangeSpecAttr(Operation *op) {
     parent = parent->getParentOfType<scf::IfOp>();
   }
   return {};
+}
+
+static std::optional<int64_t> getKnownWorkgroupSubgroups(Operation *op) {
+  auto func = op->getParentOfType<gpu::GPUFuncOp>();
+  auto blockSize = func ? func.getKnownBlockSize() : std::nullopt;
+  if (!blockSize)
+    return std::nullopt;
+  const auto *arch = xegpu::uArch::getUArch(xegpu::getChipStr(op).value_or(""));
+  if (!arch)
+    return std::nullopt;
+  int64_t threads = 1;
+  for (int64_t dim : *blockSize) {
+    auto next = llvm::checkedMul(threads, dim);
+    if (!next || dim <= 0)
+      return 0;
+    threads = *next;
+  }
+  int64_t subgroupSize = arch->getSubgroupSize();
+  return threads % subgroupSize == 0 ? threads / subgroupSize : 0;
 }
 
 static std::pair<SmallVector<int64_t>, int>
@@ -579,6 +600,12 @@ struct WgToSgConvertLayoutOp
     }
 
     // SLM path: layouts differ, need cross-subgroup data redistribution
+    if (auto range = getRangeSpecAttr(op)) {
+      auto count = getKnownWorkgroupSubgroups(op);
+      if (range.getStart().getInt() != 0 || range.getEnd().getInt() != count)
+        return rewriter.notifyMatchFailure(
+            op, "cross-subgroup conversion requires all workgroup subgroups");
+    }
     Type elemTy = cast<VectorType>(op.getSource().getType()).getElementType();
 
     SmallVector<int64_t> slmShape = llvm::to_vector(wgShape);
