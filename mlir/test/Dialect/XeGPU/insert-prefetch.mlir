@@ -17,7 +17,7 @@
 // CHECK-NEXT:      xegpu.prefetch_nd %[[PF_DESC]][%[[M]], %[[NEXT]]]
 // CHECK-NEXT:      xegpu.load_nd %[[LOAD_DESC]][%[[M]], %[[K]]]
 // CHECK:         }
-// CHECK-NOT:     xegpu.prefetch_distance
+// CHECK-NOT:     xegpu.prefetch =
 gpu.module @test {
   gpu.func @distance_2(%src: memref<256x1024xf16>, %m: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
     %c0 = arith.constant 0 : index
@@ -27,7 +27,31 @@ gpu.module @test {
     scf.for %k = %c0 to %c1024 step %c32 {
       %v = xegpu.load_nd %desc[%m, %k] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
       "test.use"(%v) : (vector<32x32xf16>) -> ()
-    } {xegpu.prefetch_distance = 2 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 2>}
+    gpu.return
+  }
+}
+
+// -----
+
+// The prefetch layout is independent of the demand load and is copied to
+// both generated sites.
+// CHECK-LABEL: gpu.func @explicit_prefetch_layout
+// CHECK:         xegpu.prefetch_nd {{.*}}layout = #xegpu.layout<sg_layout = [1, 1], sg_data = [32, 32], inst_data = [8, 16]>
+// CHECK:         scf.for
+// CHECK:           xegpu.prefetch_nd {{.*}}layout = #xegpu.layout<sg_layout = [1, 1], sg_data = [32, 32], inst_data = [8, 16]>
+// CHECK-NEXT:      xegpu.load_nd {{.*}}layout = #xegpu.layout<inst_data = [16, 16]>
+// CHECK-NOT:       xegpu.prefetch =
+// CHECK:         gpu.return
+gpu.module @test {
+  gpu.func @explicit_prefetch_layout(%src: memref<256x1024xf16>, %ub: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
+    %lb = arith.constant 0 : index
+    %step = arith.constant 32 : index
+    %desc = xegpu.create_nd_tdesc %src : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    scf.for %iv = %lb to %ub step %step {
+      %value = xegpu.load_nd %desc[0, %iv] <{layout = #xegpu.layout<inst_data = [16, 16]>}> {xegpu.prefetch = #xegpu.prefetch_policy<layout = #xegpu.layout<sg_layout = [1, 1], sg_data = [32, 32], inst_data = [8, 16]>>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      "test.use"(%value) : (vector<32x32xf16>) -> ()
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>}
     gpu.return
   }
 }
@@ -70,11 +94,96 @@ gpu.module @test {
     %r = scf.for %k = %c0 to %c1024 step %c32 iter_args(%ks = %c0) -> (index) {
       %off = arith.addi %k, %c0 : index
       %va = xegpu.load_nd %a_desc[%m, %off] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
-      %vs = xegpu.load_nd %s_desc[%m, %ks] {xegpu.prefetch_distance = 1 : i64} : !xegpu.tensor_desc<32x16xf16> -> vector<32x16xf16>
+      %vs = xegpu.load_nd %s_desc[%m, %ks] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>} : !xegpu.tensor_desc<32x16xf16> -> vector<32x16xf16>
       "test.use"(%va, %vs) : (vector<32x32xf16>, vector<32x16xf16>) -> ()
       %ks_next = arith.addi %ks, %sstep : index
       scf.yield %ks_next : index
-    } {xegpu.prefetch_distance = 2 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 2>}
+    gpu.return
+  }
+}
+
+// -----
+
+// Loop defaults and load overrides can mix B-before-A at loop start with a
+// different distance near another load. The prologue keeps its original load
+// order, and a distance of zero overrides the loop.
+// CHECK-LABEL: gpu.func @mixed_policy
+// CHECK-SAME:    %[[A:[^:]+]]: memref<256x1024xf16>, %[[B:[^:]+]]: memref<256x1024xf16>, %[[C:[^:]+]]: memref<256x1024xf16>
+// CHECK:         %[[AD:[^ ]+]] = xegpu.create_nd_tdesc %[[A]]
+// CHECK:         %[[BD:[^ ]+]] = xegpu.create_nd_tdesc %[[B]]
+// CHECK:         %[[CD:[^ ]+]] = xegpu.create_nd_tdesc %[[C]]
+// CHECK:         %[[AP:[^ ]+]] = xegpu.create_nd_tdesc %[[A]]
+// CHECK:         %[[BP:[^ ]+]] = xegpu.create_nd_tdesc %[[B]]
+// CHECK:         %[[CP:[^ ]+]] = xegpu.create_nd_tdesc %[[C]]
+// CHECK:         xegpu.prefetch_nd %[[AP]]
+// CHECK-NEXT:    xegpu.prefetch_nd %[[BP]]
+// CHECK-NEXT:    xegpu.prefetch_nd %[[CP]]
+// CHECK:         xegpu.prefetch_nd %[[AP]]
+// CHECK-NEXT:    xegpu.prefetch_nd %[[BP]]
+// CHECK-NEXT:    scf.for %[[IV:[^ ]+]] =
+// CHECK:           %[[DIST:[^ ]+]] = arith.constant 64 : index
+// CHECK-NEXT:      %[[AHEAD:[^ ]+]] = arith.addi %[[IV]], %[[DIST]] : index
+// CHECK-NEXT:      xegpu.prefetch_nd %[[BP]][0, %[[AHEAD]]]
+// CHECK-NEXT:      xegpu.prefetch_nd %[[AP]][0, %[[AHEAD]]]
+// CHECK-NEXT:      xegpu.load_nd %[[AD]][0, %[[IV]]]
+// CHECK-NEXT:      xegpu.load_nd %[[BD]][0, %[[IV]]]
+// CHECK:           %[[NEXT:[^ ]+]] = arith.addi %[[IV]], %{{.*}} : index
+// CHECK-NEXT:      xegpu.prefetch_nd %[[CP]][0, %[[NEXT]]]
+// CHECK-NEXT:      xegpu.load_nd %[[CD]][0, %[[IV]]]
+// CHECK-NEXT:      xegpu.load_nd %[[AD]][32, %[[IV]]]
+// CHECK-NOT:       xegpu.prefetch =
+// CHECK:         gpu.return
+gpu.module @test {
+  gpu.func @mixed_policy(%a: memref<256x1024xf16>, %b: memref<256x1024xf16>, %c: memref<256x1024xf16>, %ub: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
+    %lb = arith.constant 0 : index
+    %step = arith.constant 32 : index
+    %ad = xegpu.create_nd_tdesc %a : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    %bd = xegpu.create_nd_tdesc %b : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    %cd = xegpu.create_nd_tdesc %c : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    scf.for %iv = %lb to %ub step %step {
+      %va = xegpu.load_nd %ad[0, %iv] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vb = xegpu.load_nd %bd[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<issue_order = -1>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vc = xegpu.load_nd %cd[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1, placement = near_load>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vd = xegpu.load_nd %ad[32, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 0>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      "test.use"(%va, %vb, %vc, %vd) : (vector<32x32xf16>, vector<32x32xf16>, vector<32x32xf16>, vector<32x32xf16>) -> ()
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 2, placement = loop_start>}
+    gpu.return
+  }
+}
+
+// -----
+
+// Loads can move their prefetch to the start of a near_load loop. Loop-start
+// prefetches with equal issue_order keep their load order.
+// CHECK-LABEL: gpu.func @loop_start_override
+// CHECK-SAME:    %[[A:[^:]+]]: memref<256x1024xf16>, %[[B:[^:]+]]: memref<256x1024xf16>, %[[C:[^:]+]]: memref<256x1024xf16>, %[[D:[^:]+]]: memref<256x1024xf16>
+// CHECK-COUNT-4: xegpu.create_nd_tdesc
+// CHECK:         %[[AP:[^ ]+]] = xegpu.create_nd_tdesc %[[A]]
+// CHECK:         %[[BP:[^ ]+]] = xegpu.create_nd_tdesc %[[B]]
+// CHECK:         %[[CP:[^ ]+]] = xegpu.create_nd_tdesc %[[C]]
+// CHECK:         %[[DP:[^ ]+]] = xegpu.create_nd_tdesc %[[D]]
+// CHECK:         scf.for
+// CHECK:           xegpu.prefetch_nd %[[CP]]
+// CHECK-NEXT:      xegpu.prefetch_nd %[[DP]]
+// CHECK-NEXT:      xegpu.prefetch_nd %[[BP]]
+// CHECK-NEXT:      xegpu.prefetch_nd %[[AP]]
+// CHECK-NEXT:      xegpu.load_nd
+gpu.module @test {
+  gpu.func @loop_start_override(%a: memref<256x1024xf16>, %b: memref<256x1024xf16>, %c: memref<256x1024xf16>, %d: memref<256x1024xf16>, %ub: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
+    %lb = arith.constant 0 : index
+    %step = arith.constant 32 : index
+    %ad = xegpu.create_nd_tdesc %a : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    %bd = xegpu.create_nd_tdesc %b : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    %cd = xegpu.create_nd_tdesc %c : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    %dd = xegpu.create_nd_tdesc %d : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    scf.for %iv = %lb to %ub step %step {
+      %va = xegpu.load_nd %ad[0, %iv] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vb = xegpu.load_nd %bd[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<placement = loop_start, issue_order = 1>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vc = xegpu.load_nd %cd[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<placement = loop_start>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %vd = xegpu.load_nd %dd[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<placement = loop_start, issue_order = 0>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      "test.use"(%va, %vb, %vc, %vd) : (vector<32x32xf16>, vector<32x32xf16>, vector<32x32xf16>, vector<32x32xf16>) -> ()
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1, placement = near_load>}
     gpu.return
   }
 }
@@ -102,18 +211,19 @@ gpu.module @test {
     scf.for %k = %c0 to %c64 step %c32 {
       %v = xegpu.load_nd %desc[%m, %k] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
       "test.use"(%v) : (vector<32x32xf16>) -> ()
-    } {xegpu.prefetch_distance = 3 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 3>}
     scf.for %k = %c0 to %c0 step %c32 {
       %v = xegpu.load_nd %desc[%m, %k] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
       "test.use"(%v) : (vector<32x32xf16>) -> ()
-    } {xegpu.prefetch_distance = 1 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>}
     gpu.return
   }
 }
 
 // -----
 
-// An unknown trip count does not introduce runtime checks in the prologue.
+// A per-load policy with dynamic bounds emits an unguarded prologue and
+// advances the in-loop prefetch by the requested distance.
 // CHECK-LABEL: gpu.func @dynamic_trip_count
 // CHECK-SAME:    (%[[SRC:.*]]: memref<256x1024xf16>, %[[M:.*]]: index, %[[LB:.*]]: index, %[[UB:.*]]: index)
 // CHECK:         %[[STEP:.*]] = arith.constant 32 : index
@@ -124,16 +234,18 @@ gpu.module @test {
 // CHECK-NEXT:    xegpu.prefetch_nd %[[PF]][%[[M]], %[[LB1]]]
 // CHECK-NEXT:    scf.for unsigned %[[K:.*]] = %[[LB]] to %[[UB]]
 // CHECK-NOT:       scf.if
-// CHECK:           xegpu.prefetch_nd %[[PF]]
+// CHECK:           %[[DIST:.*]] = arith.constant 64 : index
+// CHECK-NEXT:      %[[AHEAD:.*]] = arith.addi %[[K]], %[[DIST]] : index
+// CHECK-NEXT:      xegpu.prefetch_nd %[[PF]][%[[M]], %[[AHEAD]]]
 // CHECK-NEXT:      xegpu.load_nd %[[DESC]][%[[M]], %[[K]]]
 gpu.module @test {
   gpu.func @dynamic_trip_count(%src: memref<256x1024xf16>, %m: index, %lb: index, %ub: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
     %c32 = arith.constant 32 : index
     %desc = xegpu.create_nd_tdesc %src : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
     scf.for unsigned %k = %lb to %ub step %c32 {
-      %v = xegpu.load_nd %desc[%m, %k] : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %v = xegpu.load_nd %desc[%m, %k] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 2>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
       "test.use"(%v) : (vector<32x32xf16>) -> ()
-    } {xegpu.prefetch_distance = 2 : i64}
+    }
     gpu.return
   }
 }
@@ -144,7 +256,7 @@ gpu.module @test {
 // loop's distance. The attribute is still removed.
 // CHECK-LABEL: gpu.func @negative_distance_zero
 // CHECK-NOT:     xegpu.prefetch_nd
-// CHECK-NOT:     xegpu.prefetch_distance
+// CHECK-NOT:     xegpu.prefetch =
 gpu.module @test {
   gpu.func @negative_distance_zero(%src: memref<256x1024xf16>, %m: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
     %c0 = arith.constant 0 : index
@@ -152,9 +264,9 @@ gpu.module @test {
     %c1024 = arith.constant 1024 : index
     %desc = xegpu.create_nd_tdesc %src : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
     scf.for %k = %c0 to %c1024 step %c32 {
-      %v = xegpu.load_nd %desc[%m, %k] {xegpu.prefetch_distance = 0 : i64} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+      %v = xegpu.load_nd %desc[%m, %k] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 0>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
       "test.use"(%v) : (vector<32x32xf16>) -> ()
-    } {xegpu.prefetch_distance = 1 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>}
     gpu.return
   }
 }
@@ -179,7 +291,7 @@ gpu.module @test {
       %x_next = arith.muli %x, %c32 : index
       %p_next = arith.addi %p, %inc : vector<2xindex>
       scf.yield %x_next, %p_next : index, vector<2xindex>
-    } {xegpu.prefetch_distance = 1 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>}
     gpu.return
   }
 }
@@ -201,7 +313,7 @@ gpu.module @test {
       %v = xegpu.load_nd %desc[%m, %k] : !xegpu.tensor_desc<32x16xi8> -> vector<32x16xi8>
       %w = xegpu.load_nd %rank_one[%k] : !xegpu.tensor_desc<16xf32> -> vector<16xf32>
       "test.use"(%v, %w) : (vector<32x16xi8>, vector<16xf32>) -> ()
-    } {xegpu.prefetch_distance = 1 : i64}
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1>}
     gpu.return
   }
 }
