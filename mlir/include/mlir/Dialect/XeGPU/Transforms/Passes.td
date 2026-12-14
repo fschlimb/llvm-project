@@ -109,8 +109,13 @@ def XeGPUInsertPrefetch : Pass<"xegpu-insert-prefetch"> {
     override individual fields of the loop's policy; a distance of 0 disables
     prefetching for that load. In-loop prefetches are placed right before
     their load (`placement = near_load`, the default) or at the start of the
-    loop body (`placement = loop_start`). There, they are ordered by the
-    load's `issue_order` (default 0), then by load order.
+    loop body (`placement = loop_start`).
+
+    Only loads with `loop_start` placement may specify `issue_order`, a
+    signed 64-bit integer that defaults to `0`. Loop-start prefetches are
+    emitted in ascending `issue_order`; ties preserve the order of the
+    corresponding loads. This does not affect prologue prefetches or reorder
+    the loads themselves.
 
     For a loop `for %iv = %lb to %ub step %s`, prefetching distance N emits
       - a prologue before the loop prefetching iterations 0 .. N-1, and
