@@ -120,8 +120,8 @@ consumePrefetchPolicy(Operation *op, PrefetchPolicy policy = {}) {
   return policy;
 }
 
-/// Checks whether the target can infer a workgroup prefetch layout, or the
-/// subgroups can distribute the given `layout`.
+/// Checks whether the target can infer a workgroup prefetch layout or lower
+/// the requested `layout` to supported prefetch tiles.
 static bool isPrefetchable(xegpu::LoadNdOp load, xegpu::LayoutAttr layout) {
   std::optional<std::string> chip = xegpu::getChipStr(load);
   const xegpu::uArch::uArch *uArch =
@@ -141,9 +141,30 @@ static bool isPrefetchable(xegpu::LoadNdOp load, xegpu::LayoutAttr layout) {
   if (xegpu::RangeAttr range = xegpu::getRangeSpecAttr(load))
     fits = layout.getNumSubgroups() ==
            range.getEnd().getInt() - range.getStart().getInt();
-  return fits && layout.getRank() == tdescTy.getRank() &&
-         cast<xegpu::DistributeLayoutAttr>(layout).isDistributable(
-             llvm::to_vector(tdescTy.getShape()));
+  auto distributeLayout = cast<xegpu::DistributeLayoutAttr>(layout);
+  if (!fits || layout.getRank() != tdescTy.getRank() ||
+      failed(distributeLayout.computeDistributedShape(
+          llvm::to_vector(tdescTy.getShape()))))
+    return false;
+  if (auto sgLayout = distributeLayout.dropSgLayoutAndData();
+      sgLayout && !sgLayout.isDistributable(layout.getEffectiveSgDataAsInt()))
+    return false;
+
+  const auto *prefetch =
+      cast<xegpu::uArch::Subgroup2DBlockPrefetchInstruction>(uArch->getInstruction(
+          xegpu::uArch::InstructionKind::Subgroup2DBlockPrefetch));
+  auto blockShapes = prefetch->getBlockWidthHeightCount(tdescTy.getElementType());
+  if (!blockShapes)
+    return false;
+  auto [widths, heights, counts] = *blockShapes;
+  auto instData = layout.getInstData();
+  auto tile = (instData ? instData : layout.getSgData()).asArrayRef();
+  auto supportsDim = [&](int extent, ArrayRef<int> sizes) {
+    return instData ? llvm::is_contained(sizes, extent)
+                    : xegpu::getLargestDivisor(extent, sizes) > 0;
+  };
+  return supportsDim(tile.back(), widths) &&
+         supportsDim(tile[tile.size() - 2], heights);
 }
 
 /// Checks whether the offsets of `load` can be recomputed for an arbitrary

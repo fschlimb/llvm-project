@@ -70,6 +70,36 @@ gpu.module @test {
 
 // -----
 
+gpu.module @test {
+  gpu.func @unsupported_prefetch_inst_tile(%src: memref<256x1024xf16>, %ub: index) kernel attributes {known_block_size = array<i32: 16, 1, 1>} {
+    %lb = arith.constant 0 : index
+    %step = arith.constant 32 : index
+    %desc = xegpu.create_nd_tdesc %src : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    scf.for %iv = %lb to %ub step %step {
+      // expected-error @below {{cannot prefetch: no valid prefetch layout for the target and subgroups}}
+      %value = xegpu.load_nd %desc[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1, layout = #xegpu.layout<sg_layout = [1, 1], sg_data = [32, 32], inst_data = [8, 8]>>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+    }
+    gpu.return
+  }
+}
+
+// -----
+
+gpu.module @test {
+  gpu.func @no_supported_prefetch_inst_tile(%src: memref<256x1024xf16>, %ub: index) kernel attributes {known_block_size = array<i32: 32, 1, 1>} {
+    %lb = arith.constant 0 : index
+    %step = arith.constant 32 : index
+    %desc = xegpu.create_nd_tdesc %src : memref<256x1024xf16> -> !xegpu.tensor_desc<32x32xf16>
+    scf.for %iv = %lb to %ub step %step {
+      // expected-error @below {{cannot prefetch: no valid prefetch layout for the target and subgroups}}
+      %value = xegpu.load_nd %desc[0, %iv] {xegpu.prefetch = #xegpu.prefetch_policy<distance = 1, layout = #xegpu.layout<sg_layout = [2, 1], sg_data = [16, 8]>>} : !xegpu.tensor_desc<32x32xf16> -> vector<32x32xf16>
+    }
+    gpu.return
+  }
+}
+
+// -----
+
 // The layout fits the kernel's 2 subgroups but not the 1-subgroup range.
 gpu.module @test {
   gpu.func @sg_id_range_mismatch(%src: memref<256x1024xf16>, %ub: index, %cond: i1) kernel attributes {known_block_size = array<i32: 32, 1, 1>} {
