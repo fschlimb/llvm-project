@@ -37,19 +37,6 @@ namespace xegpu {
 using namespace mlir;
 
 namespace {
-
-// Retrieve the RangeAttr if it is specified.
-static xegpu::RangeAttr getRangeSpecAttr(Operation *op) {
-  Operation *parent = op->getParentOfType<scf::IfOp>();
-  while (parent) {
-    if (auto attr = llvm::dyn_cast_if_present<xegpu::RangeAttr>(
-            parent->getDiscardableAttr("sg_id_range")))
-      return attr;
-    parent = parent->getParentOfType<scf::IfOp>();
-  }
-  return {};
-}
-
 static std::optional<int64_t> getKnownWorkgroupSubgroups(Operation *op) {
   auto func = op->getParentOfType<gpu::GPUFuncOp>();
   auto blockSize = func ? func.getKnownBlockSize() : std::nullopt;
@@ -117,7 +104,7 @@ genOffsetsList(ConversionPatternRewriter &rewriter, OpType op,
       gpu::SubgroupIdOp::create(rewriter, loc, /*upper_bound=*/nullptr);
 
   // verify and adjust the sgId if the range specifier is present
-  xegpu::RangeAttr sgIdRange = getRangeSpecAttr(op);
+  xegpu::RangeAttr sgIdRange = xegpu::getRangeSpecAttr(op);
   if (sgIdRange) {
     int64_t startOfRange = sgIdRange.getStart().getInt();
     int64_t endOfRange = sgIdRange.getEnd().getInt();
@@ -600,7 +587,7 @@ struct WgToSgConvertLayoutOp
     }
 
     // SLM path: layouts differ, need cross-subgroup data redistribution
-    if (auto range = getRangeSpecAttr(op)) {
+    if (auto range = xegpu::getRangeSpecAttr(op)) {
       auto count = getKnownWorkgroupSubgroups(op);
       if (range.getStart().getInt() != 0 || range.getEnd().getInt() != count)
         return rewriter.notifyMatchFailure(

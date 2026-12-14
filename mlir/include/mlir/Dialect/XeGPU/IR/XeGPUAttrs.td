@@ -149,6 +149,18 @@ def XeGPU_LaneShuffleModeAttr:
                     subgroup size.}];
 }
 
+//===----------------------------------------------------------------------===//
+// XeGPU Prefetch Placement Enums.
+//===----------------------------------------------------------------------===//
+def XeGPU_PrefetchPlacementNearLoad: I32EnumAttrCase<"NearLoad", 0, "near_load">;
+def XeGPU_PrefetchPlacementLoopStart: I32EnumAttrCase<"LoopStart", 1, "loop_start">;
+def XeGPU_PrefetchPlacement: I32EnumAttr<"PrefetchPlacement",
+      "Where an in-loop prefetch is placed in the loop body.",
+      [XeGPU_PrefetchPlacementNearLoad, XeGPU_PrefetchPlacementLoopStart]> {
+  let genSpecializedAttr = 0;
+  let cppNamespace = "::mlir::xegpu";
+}
+
 def DistributeLayoutAttr: AttrInterface<"DistributeLayoutAttr"> {
   let cppNamespace = "::mlir::xegpu";
   let description = [{
@@ -936,6 +948,30 @@ def XeGPU_RangeAttr : XeGPUAttr<"Range", "range"> {
   ];
 
   let assemblyFormat = "`<` `[`$start `,` $end `]` `>`";
+  let genVerifyDecl = 1;
+}
+
+def XeGPU_PrefetchPolicyAttr : XeGPUAttr<"PrefetchPolicy", "prefetch_policy"> {
+  let summary = [{Specifies how to prefetch ahead of loads in a loop}];
+  let description = [{
+    `PrefetchPolicyAttr` configures the `xegpu-insert-prefetch` pass. It is
+    attached as the discardable attribute `xegpu.prefetch` to an `scf.for`,
+    or to an `xegpu.load_nd` in its body to override the loop's fields.
+    ```mlir
+    scf.for %iv = %lb to %ub step %step {
+      ...
+    } {xegpu.prefetch = #xegpu.prefetch_policy<distance = 2, placement = loop_start>}
+    ```
+  }];
+
+  let parameters = (ins
+    OptionalParameter<"std::optional<int64_t>">:$distance,
+    OptionalParameter<"std::optional<PrefetchPlacement>">:$placement,
+    OptionalParameter<"std::optional<int64_t>">:$issue_order,
+    OptionalParameter<"LayoutAttr">:$layout
+  );
+
+  let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }
 

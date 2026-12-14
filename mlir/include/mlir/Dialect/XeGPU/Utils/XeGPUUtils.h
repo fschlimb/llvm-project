@@ -109,6 +109,10 @@ std::optional<std::string> getChipStr(Operation *op);
 FailureOr<int64_t> getNumSubgroupsFromBlockSize(Operation *op,
                                                 int64_t subgroupSize);
 
+/// Returns the `sg_id_range` of the innermost enclosing `scf.if` that has one,
+/// or null.
+RangeAttr getRangeSpecAttr(Operation *op);
+
 /// Generates element-wise addition ops of two arrays with same length.
 SmallVector<OpFoldResult> addElementwise(OpBuilder &builder, Location loc,
                                          ArrayRef<OpFoldResult> lhs,
